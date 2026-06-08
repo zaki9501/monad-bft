@@ -99,6 +99,7 @@ const STATESYNC_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 const EXECUTION_DELAY: u64 = 3;
 const WALTRACE_CHANNEL_CAPACITY: usize = 1024;
+const WAL_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 fn main() {
     let mut cmd = Cli::command();
@@ -304,7 +305,7 @@ async fn run(node_state: NodeState) -> Result<(), ()> {
         config_loader: ConfigLoader::new(node_state.node_config_path),
     };
 
-    let waltrace_tx = if node_state.wal_chunks == 0 {
+    let mut waltrace_tx = if node_state.wal_chunks == 0 {
         info!("wal is disabled");
         None
     } else {
@@ -327,11 +328,20 @@ async fn run(node_state: NodeState) -> Result<(), ()> {
                         return;
                     }
                 };
+                // A transient wal IO error (e.g. a disk hiccup, or the wal-path
+                // being wiped by an external cleanup job) must not permanently
+                // disable tracing. Keep the thread alive and rate-limit the
+                // error log so a persistent failure cannot flood the journal.
+                let mut last_push_err_log: Option<Instant> = None;
                 while let Ok(event) = waltrace_rx.recv() {
                     let _wal_event_span = tracing::trace_span!("wal_event_span").entered();
                     if let Err(err) = wal.push(&event) {
-                        event!(Level::ERROR, ?err, "failed to push to wal");
-                        return;
+                        if last_push_err_log
+                            .map_or(true, |last| last.elapsed() >= WAL_ERROR_LOG_INTERVAL)
+                        {
+                            event!(Level::ERROR, ?err, "failed to push to wal");
+                            last_push_err_log = Some(Instant::now());
+                        }
                     }
                 }
             })
@@ -479,20 +489,29 @@ async fn run(node_state: NodeState) -> Result<(), ()> {
                 {
                     let _ledger_span = ledger_span.enter();
                     if event.is_wal_logged() {
-                        if let Some(waltrace_tx) = waltrace_tx.as_ref() {
+                        let mut waltrace_disconnected = false;
+                        if let Some(tx) = waltrace_tx.as_ref() {
                             let wal_event = LogFriendlyMonadEvent {
                                 timestamp: Utc::now(),
                                 event: event.lossy_clone(),
                             };
-                            match waltrace_tx.try_send(wal_event) {
+                            match tx.try_send(wal_event) {
                                 Ok(()) => {}
                                 Err(TrySendError::Full(_)) => {
                                     warn!("waltrace is lagging; dropping wal event");
                                 }
                                 Err(TrySendError::Disconnected(_)) => {
-                                    event!(Level::ERROR, "waltrace thread stopped");
+                                    waltrace_disconnected = true;
                                 }
                             }
+                        }
+                        if waltrace_disconnected {
+                            // The persist thread is gone (e.g. it panicked, or
+                            // failed to initialize the wal). Log once and stop
+                            // trying; otherwise every wal event would emit an
+                            // ERROR and flood the journal.
+                            event!(Level::ERROR, "waltrace thread stopped");
+                            waltrace_tx = None;
                         }
                     }
                 }

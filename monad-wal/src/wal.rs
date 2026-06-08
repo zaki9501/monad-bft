@@ -190,7 +190,15 @@ where
             let Some(oldest) = self.rotated.pop_front() else {
                 break;
             };
-            fs::remove_file(oldest.path)?;
+            // A retained chunk being already gone (e.g. removed by an external
+            // cleanup job) is benign: the goal is for the file to not exist.
+            match fs::remove_file(&oldest.path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    debug!(path = %oldest.path.display(), "wal chunk already removed");
+                }
+                Err(err) => return Err(err.into()),
+            }
         }
         Ok(())
     }
@@ -286,6 +294,10 @@ fn create_chunk(
     timestamp: u64,
     generation: u64,
 ) -> Result<ActiveChunkState, WALError> {
+    // Recreate the directory if it disappeared underneath us (e.g. an external
+    // cleanup job wiped the wal-path while the node was running). Without this,
+    // a rotation into a missing directory fails and kills the persist thread.
+    fs::create_dir_all(dir_path)?;
     let path = chunk_path(dir_path, timestamp, generation);
     let handle = OpenOptions::new()
         .read(true)
@@ -519,5 +531,157 @@ mod test {
                 generation: 3,
             }]
         );
+    }
+
+    // ----------------------------------------------------------------------
+    // Regression tests: WAL persist-thread resilience.
+    //
+    // These lock in resilience to the failure chain seen on testnet:
+    //   1. an external actor removes the --wal-path dir/files out from under
+    //      the running logger (e.g. an hourly cleanup job),
+    //   2. previously the next rotation made `push()` return Err, which made
+    //      the monad-node persist thread exit, turning the bounded channel
+    //      Disconnected and flooding the journal with one
+    //      `event!(Level::ERROR, "waltrace thread stopped")` per wal event.
+    //
+    // After the fix, rotation recreates the directory and tolerates already
+    // removed chunks, so the logger self-heals and the persist thread survives.
+    // ----------------------------------------------------------------------
+
+    fn one_event_chunk_size(events_per_chunk: u64) -> u64 {
+        (EVENT_HEADER_LEN + Serializable::<Bytes>::serialize(&TestEvent { data: 0 }).len()) as u64
+            * events_per_chunk
+    }
+
+    /// Defect C: when the WAL directory is removed under a running logger, the
+    /// next rotation transparently recreates it and `push` keeps succeeding --
+    /// the running logger self-heals just like a fresh `build()` does.
+    #[test]
+    fn wal_logger_recovers_when_dir_removed() {
+        let tmpdir = tempdir().unwrap();
+        let wal_dir = tmpdir.path().join("wal");
+        let chunk_size = one_event_chunk_size(2);
+
+        let mut logger: WALogger<TestEvent> = WALoggerConfig::new(wal_dir.clone(), false)
+            .with_chunks(4)
+            .with_chunk_size(chunk_size)
+            .build()
+            .unwrap();
+
+        // Fill the active chunk so subsequent pushes trigger rotations.
+        logger.push(&TestEvent { data: 0 }).unwrap();
+        logger.push(&TestEvent { data: 1 }).unwrap();
+
+        // External cleanup wipes the wal-path (matches "dir sat empty after").
+        std::fs::remove_dir_all(&wal_dir).unwrap();
+
+        // Every subsequent push must succeed: rotation recreates the directory.
+        for data in 2..16 {
+            logger
+                .push(&TestEvent { data })
+                .expect("push must self-heal after the wal dir is removed");
+        }
+
+        assert!(!discover_chunks(&wal_dir).unwrap().is_empty());
+    }
+
+    /// Defect C: a retained rotated chunk being removed externally is benign --
+    /// `trim_oldest_chunks` tolerates NotFound and `push` keeps working.
+    #[test]
+    fn trim_tolerates_externally_removed_chunk() {
+        let tmpdir = tempdir().unwrap();
+        let wal_dir = tmpdir.path().join("wal");
+        let chunk_size = one_event_chunk_size(2);
+
+        let mut logger: WALogger<TestEvent> = WALoggerConfig::new(wal_dir.clone(), false)
+            .with_chunks(3)
+            .with_chunk_size(chunk_size)
+            .build()
+            .unwrap();
+
+        // Build up retained rotated chunks.
+        for data in 0..8 {
+            logger.push(&TestEvent { data }).unwrap();
+        }
+
+        // Delete the oldest retained chunk (the one trim will pop next).
+        let mut discovered = discover_chunks(&wal_dir).unwrap();
+        discovered.sort_by_key(|c| (c.timestamp, c.generation));
+        let oldest = discovered.first().expect("expected retained chunks").clone();
+        std::fs::remove_file(&oldest.path).unwrap();
+
+        // Further rotations (which trigger trim) must not fail.
+        for data in 8..40 {
+            logger
+                .push(&TestEvent { data })
+                .expect("trim must tolerate an externally removed chunk");
+        }
+    }
+
+    /// Defects A + B (end-to-end): reproduces the monad-node wiring
+    /// (`sync_channel` + a persist thread). With the resilient logger the
+    /// thread no longer dies when the wal-path is wiped, so the consensus side
+    /// never sees a Disconnected channel -- i.e. no "waltrace thread stopped"
+    /// flood and no permanent loss of tracing.
+    #[test]
+    fn persist_thread_survives_dir_removal() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc::{sync_channel, TrySendError},
+            Arc,
+        };
+
+        let tmpdir = tempdir().unwrap();
+        let wal_dir = tmpdir.path().join("wal");
+        let chunk_size = one_event_chunk_size(2);
+
+        // Mirror monad-node: WALTRACE_CHANNEL_CAPACITY == 1024.
+        let (tx, rx) = sync_channel::<TestEvent>(1024);
+        let ready = Arc::new(AtomicBool::new(false));
+
+        let thread_dir = wal_dir.clone();
+        let thread_ready = ready.clone();
+        let handle = std::thread::Builder::new()
+            .name("regression_waltrace".to_string())
+            .spawn(move || {
+                let mut wal: WALogger<TestEvent> = WALoggerConfig::new(thread_dir, false)
+                    .with_chunks(4)
+                    .with_chunk_size(chunk_size)
+                    .build()
+                    .unwrap();
+                thread_ready.store(true, Ordering::SeqCst);
+                // Fixed monad-node loop body: keep going on a push error.
+                while let Ok(event) = rx.recv() {
+                    let _ = wal.push(&event);
+                }
+            })
+            .unwrap();
+
+        // Wait until the persist thread has created the wal dir.
+        while !ready.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+
+        // External cleanup wipes the wal-path while the node keeps running.
+        std::fs::remove_dir_all(&wal_dir).unwrap();
+
+        // Emit many wal events; the thread must never disconnect (i.e. die).
+        let mut data: u64 = 0;
+        while data < 50_000 {
+            match tx.try_send(TestEvent { data }) {
+                Ok(()) => data += 1,
+                Err(TrySendError::Full(_)) => std::thread::yield_now(),
+                Err(TrySendError::Disconnected(_)) => {
+                    panic!("persist thread died after wal dir removal (regression)")
+                }
+            }
+        }
+
+        // Close the channel and let the thread drain and exit cleanly.
+        drop(tx);
+        handle.join().unwrap();
+
+        // The logger recreated the wal-path and resumed persisting.
+        assert!(!discover_chunks(&wal_dir).unwrap().is_empty());
     }
 }
